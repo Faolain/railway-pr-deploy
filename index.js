@@ -83,6 +83,16 @@ async function getEnvironments() {
                     node {
                         id
                         name
+                        deploymentTriggers {
+                            edges {
+                                node {
+                                    id
+                                    environmentId
+                                    branch
+                                    projectId
+                                }
+                            }
+                        }
                         deployments {
                             edges {
                                 node {
@@ -313,34 +323,44 @@ async function run() {
         // Filter the response to only include the environment name we are looking to create
         const filteredEdges = response.environments.edges.filter((edge) => edge.node.name === DEST_ENV_NAME);
 
-        // If there is a match this means the environment already exists
-        if (filteredEdges.length == 1) {
-            throw new Error('Environment already exists. Please delete the environment via API or Railway Dashboard and try again.')
-        }
-
-        let srcEnvironmentId = SRC_ENVIRONMENT_ID;
-
-        // If no source ENV_ID provided get Source Environment ID to base new PR environment from (aka use the same environment variables)
-        if (!SRC_ENVIRONMENT_ID) {
-            srcEnvironmentId = response.environments.edges.filter((edge) => edge.node.name === SRC_ENVIRONMENT_NAME)[0].node.id;
-        }
-
-        // Create the new Environment based on the Source Environment
-        const createdEnvironment = await createEnvironment(srcEnvironmentId);
-        console.log("Created Environment:")
-        console.dir(createdEnvironment, { depth: null })
-
-        const { id: environmentId } = createdEnvironment.environmentCreate;
-
-        // Get all the Deployment Triggers
+        // If there is a match this means the environment already exists. Update it instead of failing.
+        let environmentId;
+        let serviceInstances;
         const deploymentTriggerIds = [];
-        for (const deploymentTrigger of createdEnvironment.environmentCreate.deploymentTriggers.edges) {
-            const { id: deploymentTriggerId } = deploymentTrigger.node;
-            deploymentTriggerIds.push(deploymentTriggerId);
-        }
 
-        // Get all the Service Instances
-        const { serviceInstances } = createdEnvironment.environmentCreate;
+        if (filteredEdges.length > 0) {
+            const existingEnvironment = filteredEdges[0].node;
+            console.log(`Environment ${DEST_ENV_NAME} already exists. Updating existing environment instead of creating a new one.`);
+
+            environmentId = existingEnvironment.id;
+            serviceInstances = existingEnvironment.serviceInstances;
+
+            for (const deploymentTrigger of existingEnvironment.deploymentTriggers?.edges ?? []) {
+                const { id: deploymentTriggerId } = deploymentTrigger.node;
+                deploymentTriggerIds.push(deploymentTriggerId);
+            }
+        } else {
+            let srcEnvironmentId = SRC_ENVIRONMENT_ID;
+
+            // If no source ENV_ID provided get Source Environment ID to base new PR environment from (aka use the same environment variables)
+            if (!SRC_ENVIRONMENT_ID) {
+                srcEnvironmentId = response.environments.edges.filter((edge) => edge.node.name === SRC_ENVIRONMENT_NAME)[0].node.id;
+            }
+
+            // Create the new Environment based on the Source Environment
+            const createdEnvironment = await createEnvironment(srcEnvironmentId);
+            console.log("Created Environment:")
+            console.dir(createdEnvironment, { depth: null })
+
+            environmentId = createdEnvironment.environmentCreate.id;
+            serviceInstances = createdEnvironment.environmentCreate.serviceInstances;
+
+            // Get all the Deployment Triggers
+            for (const deploymentTrigger of createdEnvironment.environmentCreate.deploymentTriggers.edges) {
+                const { id: deploymentTriggerId } = deploymentTrigger.node;
+                deploymentTriggerIds.push(deploymentTriggerId);
+            }
+        }
 
         // Update the Environment Variables on each Service Instance
         await updateEnvironmentVariablesForServices(environmentId, serviceInstances, ENV_VARS);
@@ -356,7 +376,7 @@ async function run() {
         const servicesToRedeploy = [];
 
         // Get the names for each deployed service
-        for (const serviceInstance of createdEnvironment.environmentCreate.serviceInstances.edges) {
+        for (const serviceInstance of serviceInstances.edges) {
             const { domains } = serviceInstance.node;
             const { service } = await getService(serviceInstance.node.serviceId);
             const { name } = service;
@@ -366,9 +386,11 @@ async function run() {
             }
 
             if ((API_SERVICE_NAME && name === API_SERVICE_NAME) || name === 'app' || name === 'backend' || name === 'web') {
-                const { domain } = domains.serviceDomains?.[0];
-                console.log('Domain:', domain)
-                core.setOutput('service_domain', domain);
+                const domain = domains?.serviceDomains?.[0]?.domain;
+                if (domain) {
+                    console.log('Domain:', domain)
+                    core.setOutput('service_domain', domain);
+                }
             }
         }
 
